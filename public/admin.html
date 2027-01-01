@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Order API Demo — Admin</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 960px; padding: 0 1rem; color: #1a1a1a; }
+  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+  th, td { border: 1px solid #ddd; padding: 0.4rem 0.6rem; text-align: left; }
+  th { background: #f5f5f5; }
+  button { cursor: pointer; padding: 0.3rem 0.7rem; margin-right: 0.3rem; }
+  input, select { padding: 0.35rem; margin-right: 0.4rem; }
+  .badge { padding: 0.1rem 0.5rem; border-radius: 1rem; background: #eee; font-size: 0.8rem; }
+  .ok { background: #d9f2d9; } .bad { background: #f6d5d5; }
+  #msg { min-height: 1.2em; color: #555; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+</style>
+</head>
+<body>
+<h1>E-commerce Order API — Admin Demo</h1>
+<p>Demo project: signed payment webhooks, idempotent processing, CRM order sync with retries. Payment provider and CRM are sandbox mocks.</p>
+<p id="msg"></p>
+
+<section id="loginBox">
+  <h2>1. Admin login (JWT)</h2>
+  <div class="row">
+    <input id="username" value="admin" aria-label="username" />
+    <input id="password" type="password" value="demo1234" aria-label="password" />
+    <button id="loginBtn">Log in</button>
+    <span id="loginState" class="badge">not logged in</span>
+  </div>
+</section>
+
+<section>
+  <h2>2. Create an order</h2>
+  <div class="row">
+    <input id="custName" value="Alice Example" aria-label="customer name" />
+    <input id="custEmail" value="alice@example.com" aria-label="customer email" />
+    <select id="productSelect" aria-label="product"></select>
+    <input id="qty" type="number" value="1" min="1" style="width:4rem" aria-label="quantity" />
+    <button id="createOrderBtn">Create order</button>
+  </div>
+</section>
+
+<section>
+  <h2>3. Orders</h2>
+  <label>Status <select id="statusFilter"><option value="">all</option><option>pending</option><option>paid</option><option>shipped</option><option>completed</option><option>cancelled</option><option>partially_refunded</option><option>refunded</option></select></label>
+  <label>Search <input id="searchBox" placeholder="name or email"></label>
+  <button id="refreshBtn">Refresh</button>
+  <button id="csvBtn">Export CSV</button>
+  <table>
+    <thead><tr><th>ID</th><th>Customer</th><th>Items</th><th>Total</th><th>Status</th><th>Actions</th></tr></thead>
+    <tbody id="ordersBody"><tr><td colspan="6">Log in, then refresh.</td></tr></tbody>
+  </table>
+  <p>“Simulate payment” sends a correctly signed <code>payment.succeeded</code> webhook through the real verification + idempotency pipeline. Clicking it again with the same event ID demonstrates duplicate-delivery handling.</p>
+</section>
+
+<section>
+  <h2>4. CRM sync log</h2>
+  <table>
+    <thead><tr><th>Event</th><th>Order</th><th>Type</th><th>Status</th><th>Attempts</th><th>Last error</th></tr></thead>
+    <tbody id="syncBody"><tr><td colspan="6">—</td></tr></tbody>
+  </table>
+</section>
+
+<script>
+let token = null;
+let lastEventByOrder = {};
+const $ = (id) => document.getElementById(id);
+const money = (cents) => '$' + (cents / 100).toFixed(2);
+function say(text) { $('msg').textContent = text; }
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: {
+      'content-type': 'application/json',
+      ...(token ? { authorization: 'Bearer ' + token } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function loadProducts() {
+  const products = await api('/api/products');
+  $('productSelect').innerHTML = products
+    .map((p) => `<option value="${p.id}">${p.name} — ${money(p.priceCents)}</option>`)
+    .join('');
+}
+
+async function refresh() {
+  if (!token) return;
+  const [orders, syncLog] = await Promise.all([api('/api/orders'), api('/api/sync-log')]);
+  $('ordersBody').innerHTML = orders.length ? orders.map((o) => `
+    <tr>
+      <td>${o.id}</td><td>${o.customerName}<br><small>${o.customerEmail}</small></td>
+      <td>${o.items.map((i) => `${i.name} × ${i.qty}`).join('<br>')}</td>
+      <td>${money(o.totalCents)}</td>
+      <td><span class="badge">${o.status}</span></td>
+      <td>
+        <button onclick="simulatePayment(${o.id}, false)">Simulate payment</button>
+        <button onclick="simulatePayment(${o.id}, true)">Replay same webhook</button>
+        <button onclick="simulateRefund(${o.id})">Simulate refund</button>
+        <button onclick="setStatus(${o.id}, 'shipped')">Ship</button>
+        <button onclick="setStatus(${o.id}, 'completed')">Complete</button>
+        <button onclick="setStatus(${o.id}, 'cancelled')">Cancel</button>
+      </td>
+    </tr>`).join('') : '<tr><td colspan="6">No orders yet.</td></tr>';
+  $('syncBody').innerHTML = syncLog.length ? syncLog.map((s) => `
+    <tr><td><small>${s.eventId.slice(0, 8)}…</small></td><td>${s.orderId ?? ''}</td>
+    <td>${s.type}</td>
+    <td><span class="badge ${s.status === 'success' ? 'ok' : s.status === 'failed' ? 'bad' : ''}">${s.status}</span></td>
+    <td>${s.attempts}</td><td>${s.lastError || ''} ${s.status === 'failed' ? `<button onclick="replaySync(${s.id})">Replay</button>` : ''}</td></tr>`).join('')
+    : '<tr><td colspan="6">—</td></tr>';
+}
+
+// Dead-letter replay: re-send a failed CRM sync with its original eventId
+// (the receiver dedupes, so replaying is safe even if the first attempt
+// actually landed).
+async function replaySync(id) {
+  const result = await api(`/api/sync-log/${id}/replay`, { method: 'POST' });
+  say(result.syncStatus ? `Replay: ${result.syncStatus}` : (result.error || 'Replay failed'));
+  refresh();
+}
+async function simulateRefund(orderId) {
+  const result = await api('/api/demo/simulate-payment', { method: 'POST',
+    body: JSON.stringify({ orderId, type: 'payment.refunded' }) });
+  say(result.note || 'Refund webhook processed.');
+  refresh();
+}
+async function simulatePayment(orderId, replay) {
+  try {
+    const body = { orderId };
+    if (replay && lastEventByOrder[orderId]) body.eventId = lastEventByOrder[orderId];
+    const result = await api('/api/demo/simulate-payment', {
+      method: 'POST', body: JSON.stringify(body),
+    });
+    lastEventByOrder[orderId] = result.simulatedEventId;
+    say(result.duplicate
+      ? `Duplicate webhook ${result.simulatedEventId} acknowledged and ignored (idempotency).`
+      : `Payment webhook processed; order ${orderId} is now paid.`);
+    setTimeout(refresh, 300);
+  } catch (e) { say('Error: ' + e.message); }
+}
+
+async function setStatus(orderId, status) {
+  try {
+    await api(`/api/orders/${orderId}/status`, {
+      method: 'PATCH', body: JSON.stringify({ status }),
+    });
+    say(`Order ${orderId} -> ${status}`);
+    refresh();
+  } catch (e) { say('Rejected: ' + e.message); }
+}
+
+$('loginBtn').onclick = async () => {
+  try {
+    const data = await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: $('username').value, password: $('password').value }),
+    });
+    token = data.token;
+    $('loginState').textContent = 'logged in (JWT)';
+    $('loginState').className = 'badge ok';
+    say('Logged in. Create an order, then simulate its payment webhook.');
+    refresh();
+  } catch (e) { say('Login failed: ' + e.message); }
+};
+
+$('createOrderBtn').onclick = async () => {
+  try {
+    const data = await api('/api/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        customerName: $('custName').value,
+        customerEmail: $('custEmail').value,
+        items: [{ productId: Number($('productSelect').value), qty: Number($('qty').value) }],
+      }),
+    });
+    say(`Order ${data.order.id} created (pending). CRM sync: ${data.crmSync.status}.`);
+    refresh();
+  } catch (e) { say('Error: ' + e.message); }
+};
+
+$('refreshBtn').onclick = refresh;
+loadProducts().catch((e) => say('Error: ' + e.message));
+</script>
+</body>
+</html>
+
+<script>document.getElementById('csvBtn')?.addEventListener('click', async () => { const r = await fetch('/api/orders/export.csv', { headers: { authorization: 'Bearer ' + token } }); const blob = await r.blob(); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'orders.csv'; a.click(); });</script>

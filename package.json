@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2"},"description":"E-commerce order API with signed payment webhooks, idempotent processing, and CRM order sync (demo project, sandbox mocks).","engines":{"node":">=22.5"},"main":"src/server.js","name":"node-ecommerce-order-api","scripts":{"start":"node src/server.js","test":"node --test tests/*.test.js"},"type":"commonjs","version":"1.0.0"}
